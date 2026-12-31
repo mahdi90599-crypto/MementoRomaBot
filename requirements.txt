@@ -2,3 +2,4 @@ python-telegram-bot
 groq
 ddgs
 google-genai
+edge-tts
