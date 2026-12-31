@@ -5,70 +5,48 @@ from telegram.ext import (
     Application,
     MessageHandler,
     ContextTypes,
-    filters
+    filters,
 )
 from groq import AsyncGroq
 
 logging.basicConfig(level=logging.INFO)
 
-groq = AsyncGroq(
-    api_key=os.environ["GROQ_API_KEY"]
-)
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 
-async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
+client = AsyncGroq(api_key=GROQ_API_KEY)
+
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.effective_message
     if not message or not message.text:
         return
 
-    bot_info = await context.bot.get_me()
-    username = bot_info.username
+    bot_username = context.bot.username
 
-    mentioned = f"@{username}".lower() in message.text.lower()
-    replied = (
-        message.reply_to_message
-        and message.reply_to_message.from_user
-        and message.reply_to_message.from_user.id == bot_info.id
-    )
-
-    if not (mentioned or replied):
+    if f"@{bot_username}" not in message.text and not message.reply_to_message:
         return
 
-    prompt = message.text.replace(f"@{username}", "").strip()
-
-    if not prompt and message.reply_to_message:
-        prompt = message.reply_to_message.text or "سلام"
+    question = message.text.replace(f"@{bot_username}", "").strip()
 
     try:
-        response = await groq.chat.completions.create(
-            model="llama-3.3-70b-versatile",
+        response = await client.chat.completions.create(
+            model="llama-3.1-8b-instant",
             messages=[
-                {
-                    "role": "system",
-                    "content": "تو MementoRomaBot هستی. فارسی، دوستانه و هوشمند پاسخ بده."
-                },
-                {
-                    "role": "user",
-                    "content": prompt
-                }
-            ]
+                {"role": "system", "content": "تو دستیار فارسی‌زبان و خوش‌برخوردی. واضح و مفید جواب بده."},
+                {"role": "user", "content": question},
+            ],
         )
 
         answer = response.choices[0].message.content
-        await message.reply_text(answer or "جوابی پیدا نکردم.")
+        await message.reply_text(answer)
 
-    except Exception as e:
-        logging.exception(e)
+    except Exception:
+        logging.exception("Groq API error")
         await message.reply_text("فعلاً مشکلی پیش اومده. دوباره امتحان کن.")
 
 def main():
-    token = os.environ["BOT_TOKEN"]
-
-    app = Application.builder().token(token).build()
-
-    app.add_handler(
-        MessageHandler(filters.TEXT & ~filters.COMMAND, chat)
-    )
-
+    app = Application.builder().token(BOT_TOKEN).build()
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.run_polling()
 
 if __name__ == "__main__":
