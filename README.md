@@ -34,7 +34,7 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     "role": "system",
                     "content": "تو Memento هستی، یک عضو صمیمی، شوخ و باهوش در گروه تلگرام. فارسی محاوره‌ای صحبت کن. جواب‌ها طبیعی و کوتاه باشند."
                 },
-                {"role": "user", "content": message.text}
+             {"role": "user", "content": message.text}
             ],
             temperature=0.8
         )
