@@ -1,5 +1,6 @@
 import os
 import logging
+
 from telegram import Update
 from telegram.ext import (
     Application,
@@ -16,8 +17,10 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 
 client = AsyncGroq(api_key=GROQ_API_KEY)
 
+
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.effective_message
+
     if not message or not message.text:
         return
 
@@ -28,26 +31,46 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     question = message.text.replace(f"@{bot_username}", "").strip()
 
+    if not question and message.reply_to_message:
+        question = message.reply_to_message.text or ""
+
     try:
         response = await client.chat.completions.create(
-            model="llama-3.1-8b-instant",
+            model="openai/gpt-oss-20b",
             messages=[
-                {"role": "system", "content": "تو دستیار فارسی‌زبان و خوش‌برخوردی. واضح و مفید جواب بده."},
-                {"role": "user", "content": question},
-            ],
+                {
+                    "role": "system",
+                    "content": "تو یک دستیار فارسی زبان هستی. دوستانه، دقیق و مفید پاسخ بده."
+                },
+                {
+                    "role": "user",
+                    "content": question
+                }
+            ]
         )
 
         answer = response.choices[0].message.content
-        await message.reply_text(answer)
+        await message.reply_text(answer or "پاسخی دریافت نشد.")
 
     except Exception:
         logging.exception("Groq API error")
-        await message.reply_text("فعلاً مشکلی پیش اومده. دوباره امتحان کن.")
+        await message.reply_text(
+            "فعلاً مشکلی پیش اومده. دوباره امتحان کن."
+        )
+
 
 def main():
+    if not BOT_TOKEN or not GROQ_API_KEY:
+        raise ValueError("BOT_TOKEN یا GROQ_API_KEY تنظیم نشده است.")
+
     app = Application.builder().token(BOT_TOKEN).build()
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+
+    app.add_handler(
+        MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message)
+    )
+
     app.run_polling()
+
 
 if __name__ == "__main__":
     main()
