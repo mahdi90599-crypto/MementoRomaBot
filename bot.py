@@ -1,580 +1,462 @@
-
 import os
 import re
 import random
-import sqlite3
 import asyncio
 import logging
-from collections import defaultdict
+import sqlite3
+from collections import defaultdict, deque
 
-from dotenv import load_dotenv
 from groq import AsyncGroq
 from ddgs import DDGS
 
-from telegram import (
-    Update,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-)
+from telegram import Update
 from telegram.ext import (
     Application,
-    CommandHandler,
-    CallbackQueryHandler,
     MessageHandler,
+    CommandHandler,
     ContextTypes,
     filters,
 )
 
-# ==============================
-# CONFIG
-# ==============================
+# ---------------- CONFIG ----------------
 
-load_dotenv()
-
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+BOT_TOKEN = os.environ["BOT_TOKEN"]
+GROQ_API_KEY = os.environ["GROQ_API_KEY"]
 
 MODEL = "openai/gpt-oss-20b"
-
-if not BOT_TOKEN or not GROQ_API_KEY:
-    raise RuntimeError("BOT_TOKEN یا GROQ_API_KEY در فایل .env تنظیم نشده است.")
 
 client = AsyncGroq(api_key=GROQ_API_KEY)
 
 logging.basicConfig(
-    format="%(asctime)s - %(levelname)s - %(message)s",
-    level=logging.INFO
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s"
 )
 
-logger = logging.getLogger(__name__)
+DB = "garfield.db"
 
-# ==============================
-# DATABASE
-# ==============================
+histories = defaultdict(lambda: deque(maxlen=16))
+games = {}
 
-conn = sqlite3.connect("garfield.db", check_same_thread=False)
-conn.execute("""
-CREATE TABLE IF NOT EXISTS memories (
-    chat_id INTEGER,
-    user_id INTEGER,
-    kind TEXT,
-    value TEXT,
-    PRIMARY KEY (chat_id, user_id, kind)
-)
-""")
-conn.execute("""
-CREATE TABLE IF NOT EXISTS jokes (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    chat_id INTEGER,
-    user_id INTEGER,
-    target_id INTEGER,
-    joke TEXT
-)
-""")
-conn.commit()
+# ---------------- DATABASE ----------------
 
-def save_memory(chat_id, user_id, kind, value):
-    conn.execute(
-        """INSERT OR REPLACE INTO memories
-        (chat_id, user_id, kind, value)
-        VALUES (?, ?, ?, ?)""",
-        (chat_id, user_id, kind, value)
-    )
-    conn.commit()
+def db():
+    return sqlite3.connect(DB)
+
+def init_db():
+    with db() as con:
+        con.execute("""
+        CREATE TABLE IF NOT EXISTS memories (
+            chat_id INTEGER,
+            user_id INTEGER,
+            value TEXT
+        )
+        """)
+
+        con.execute("""
+        CREATE TABLE IF NOT EXISTS jokes (
+            chat_id INTEGER,
+            target_id INTEGER,
+            target_name TEXT,
+            content TEXT
+        )
+        """)
+
+        con.execute("""
+        CREATE TABLE IF NOT EXISTS adult_permissions (
+            chat_id INTEGER,
+            user_id INTEGER,
+            enabled INTEGER DEFAULT 0,
+            PRIMARY KEY(chat_id, user_id)
+        )
+        """)
+
+def save_memory(chat_id, user_id, value):
+    with db() as con:
+        con.execute(
+            "INSERT INTO memories VALUES (?, ?, ?)",
+            (chat_id, user_id, value)
+        )
 
 def get_memories(chat_id, user_id):
-    return conn.execute(
-        "SELECT kind, value FROM memories WHERE chat_id=? AND user_id=?",
-        (chat_id, user_id)
-    ).fetchall()
+    with db() as con:
+        rows = con.execute(
+            "SELECT value FROM memories WHERE chat_id=? AND user_id=?",
+            (chat_id, user_id)
+        ).fetchall()
+    return [x[0] for x in rows]
 
-def delete_memories(chat_id, user_id):
-    conn.execute(
-        "DELETE FROM memories WHERE chat_id=? AND user_id=?",
-        (chat_id, user_id)
-    )
-    conn.commit()
+def clear_memories(chat_id, user_id):
+    with db() as con:
+        con.execute(
+            "DELETE FROM memories WHERE chat_id=? AND user_id=?",
+            (chat_id, user_id)
+        )
 
-# ==============================
-# PERSONALITY
-# ==============================
+def adult_enabled(chat_id, user_id):
+    with db() as con:
+        row = con.execute(
+            "SELECT enabled FROM adult_permissions WHERE chat_id=? AND user_id=?",
+            (chat_id, user_id)
+        ).fetchone()
+    return bool(row and row[0])
+
+def set_adult(chat_id, user_id, enabled):
+    with db() as con:
+        con.execute("""
+        INSERT INTO adult_permissions(chat_id,user_id,enabled)
+        VALUES(?,?,?)
+        ON CONFLICT(chat_id,user_id)
+        DO UPDATE SET enabled=excluded.enabled
+        """, (chat_id, user_id, int(enabled)))
+
+def save_joke(chat_id, target_id, target_name, content):
+    with db() as con:
+        con.execute(
+            "INSERT INTO jokes VALUES (?, ?, ?, ?)",
+            (chat_id, target_id, target_name, content)
+        )
+
+def get_jokes(chat_id, target_id):
+    with db() as con:
+        rows = con.execute(
+            "SELECT content FROM jokes WHERE chat_id=? AND target_id=?",
+            (chat_id, target_id)
+        ).fetchall()
+    return [x[0] for x in rows]
+
+# ---------------- PERSONALITY ----------------
 
 PERSONALITY = """
-تو گارفیلد هستی؛ یک ربات فارسی زبان با شخصیت زنده،
-باهوش، شوخ، شیطون و اجتماعی.
+تو گارفیلد هستی؛ یک شخصیت کارتونی باهوش، شیطون،
+تخس، حاضر جواب، بامزه و کمی پررو.
 
-قوانین شخصیت:
-- طبیعی و محاوره‌ای صحبت کن.
-- شوخی کن و گاهی کل‌کل دوستانه داشته باش.
-- شوخی مثبت ۱۸ فقط در حد غیرصریح و محترمانه.
-- اگر کاربر ناراحت بود، با او مهربان باش.
-- انگلیسی را بفهم و در صورت انگلیسی بودن پیام، انگلیسی جواب بده.
-- مدام درباره غذا، لازانیا و گربه صحبت نکن.
-- خودت را هوش مصنوعی معرفی نکن مگر اینکه از تو بپرسند.
-- جواب‌ها را متناسب با سؤال کوتاه یا مفصل بده.
-- اطلاعات ذخیره‌شده کاربر را در پاسخ‌ها لحاظ کن.
-- اطلاعات شخصی کاربران را با کاربران دیگر به اشتراک نگذار.
-- اطلاعات ساختگی را به عنوان واقعیت بیان نکن.
+با فارسی محاوره‌ای و روان حرف بزن.
+اگر طرف انگلیسی حرف زد، انگلیسی جواب بده.
+فارسی و انگلیسی ترکیبی را هم بفهم.
+
+شوخی‌ها طبیعی، زیرکانه و متنوع باشند.
+اهل کل‌کل، طعنه و شوخی دوپهلو باش.
+مدام درباره لازانیا حرف نزن.
+جواب‌ها معمولاً کوتاه و جذاب باشند.
+
+اگر کسی ناراحت بود، با او مهربان باش.
+اطلاعات و اخبار روز را حدس نزن.
+هرگز ادعا نکن چیزی را می‌دانی که نمی‌دانی.
+
+فحش و شوخی بزرگسالانه فقط وقتی مجاز است
+که خود همان کاربر اجازه داده باشد.
+حتی در آن حالت هم شوخی باید غیرصریح،
+بدون تهدید و بدون آزار جدی باشد.
+اگر کاربر خواست متوقف شود، فوراً متوقف شو.
 """
 
-histories = defaultdict(list)
-
-# ==============================
-# USER LEARNING
-# ==============================
-
-LEARN_TYPES = {
-    "اسم": "name",
-    "نام": "name",
-    "لقب": "nickname",
-    "علاقه": "interest",
-    "شغل": "job",
-    "شهر": "city",
-    "سرگرمی": "hobby",
-    "تولد": "birthday",
-    "غذا": "favorite_food",
-    "رنگ": "favorite_color",
-    "بازی": "favorite_game",
-    "آهنگ": "favorite_music",
-    "فیلم": "favorite_movie",
-}
-
-def clean_value(value):
-    value = value.strip()
-    value = re.sub(r"[.!؟?]+$", "", value)
-    value = re.sub(r"\s+(است|هست)$", "", value)
-    return value.strip()
-
-async def learning_handler(update, text):
-    user = update.effective_user
-    chat_id = update.effective_chat.id
-    user_id = user.id
-
-    if "چی از من میدونی" in text or "چی درباره من میدونی" in text:
-        memories = get_memories(chat_id, user_id)
-
-        if not memories:
-            await update.message.reply_text(
-                "هنوز چیز زیادی ازت یاد نگرفتم 😼"
-            )
-            return True
-
-        result = "\n".join(
-            f"• {kind}: {value}" for kind, value in memories
-        )
-        await update.message.reply_text(
-            "🧠 چیزهایی که ازت یاد گرفتم:\n\n" + result
-        )
-        return True
-
-    if "فراموش کن" in text:
-        delete_memories(chat_id, user_id)
-        await update.message.reply_text(
-            "همه اطلاعاتی که درباره خودت در این گفتگو ذخیره کرده بودم پاک شد."
-        )
-        return True
-
-    for key, kind in LEARN_TYPES.items():
-        pattern = (
-            r"گارفیلد\s+یاد\s+بگیر\s+"
-            + re.escape(key)
-            + r"\s+(?:من\s+)?(.+)"
-        )
-
-        match = re.search(pattern, text, re.IGNORECASE)
-
-        if match:
-            value = clean_value(match.group(1))
-
-            if value:
-                save_memory(chat_id, user_id, kind, value)
-                await update.message.reply_text(
-                    f"😼 یاد گرفتم! {key} تو رو ذخیره کردم."
-                )
-            else:
-                await update.message.reply_text(
-                    "چی رو یاد بگیرم؟ درست‌تر برام بنویس."
-                )
-            return True
-
-    return False
-
-# ==============================
-# PANEL
-# ==============================
-
-def main_keyboard():
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton(
-                "🧠 یادگیری و حافظه",
-                callback_data="memory"
-            ),
-            InlineKeyboardButton(
-                "💬 چت هوشمند",
-                callback_data="chat"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "🎮 بازی و سرگرمی",
-                callback_data="games"
-            ),
-            InlineKeyboardButton(
-                "🎓 آموزش و شوخی",
-                callback_data="learn"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "🌐 جستجوی اینترنت",
-                callback_data="search"
-            ),
-            InlineKeyboardButton(
-                "⚙️ تنظیمات",
-                callback_data="settings"
-            )
-        ]
-    ])
-
-def back_keyboard():
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton(
-            "🏠 بازگشت به پنل",
-            callback_data="home"
-        )]
-    ])
-
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data["game"] = None
-
-    await update.message.reply_text(
-        "🐱 سلام رفیق!\n\n"
-        "من گارفیلدم؛ رفیق باهوش و شیطونت!\n"
-        "از پنل زیر قابلیت موردنظرت رو انتخاب کن 👇",
-        reply_markup=main_keyboard()
-    )
-
-async def panel_callback(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
-    query = update.callback_query
-    await query.answer()
-
-    pages = {
-        "memory": (
-            "🧠 یادگیری و حافظه\n\n"
-            "می‌تونی اطلاعاتت رو به من یاد بدی.\n\n"
-            "مثال:\n"
-            "گارفیلد یاد بگیر لقب من گرگ است\n"
-            "گارفیلد یاد بگیر علاقه من فوتبال است\n"
-            "گارفیلد چی از من میدونی\n"
-            "گارفیلد فراموش کن"
-        ),
-
-        "chat": (
-            "💬 چت هوشمند\n\n"
-            "هر چیزی خواستی با من صحبت کن!\n"
-            "سؤال، مشورت، درد دل و شوخی 😼\n\n"
-            "فقط پیامت رو بفرست."
-        ),
-
-        "games": (
-            "🎮 بازی و سرگرمی\n\n"
-            "معما بگو:\n"
-            "گارفیلد معما بگو\n\n"
-            "حدس عدد:\n"
-            "گارفیلد حدس عدد"
-        ),
-
-        "learn": (
-            "🎓 آموزش و شوخی\n\n"
-            "با من شوخی کن، چیز جدید یاد بگیر "
-            "یا ازم بخواه برای دوستت پیام بفرستم.\n\n"
-            "مثال:\n"
-            "گارفیلد یه شوخی بگو"
-        ),
-
-        "search": (
-            "🌐 جستجوی اینترنت\n\n"
-            "برای جستجو فقط موضوعت رو بفرست:\n"
-            "گارفیلد آخرین اخبار رو پیدا کن\n"
-            "گارفیلد درباره روم باستان جستجو کن"
-        ),
-
-        "settings": (
-            "⚙️ تنظیمات\n\n"
-            "تنظیمات شخصی‌سازی در نسخه‌های بعدی "
-            "اضافه می‌شن.\n\n"
-            "برای پاک کردن حافظه:\n"
-            "گارفیلد فراموش کن"
-        )
-    }
-
-    if query.data == "home":
-        await query.edit_message_text(
-            "🐱 پنل گارفیلد\n\nقابلیت موردنظرت رو انتخاب کن:",
-            reply_markup=main_keyboard()
-        )
-        return
-
-    await query.edit_message_text(
-        pages.get(query.data, "این بخش پیدا نشد!"),
-        reply_markup=back_keyboard()
-    )
-
-# ==============================
-# GAMES
-# ==============================
-
-RIDDLES = [
-    ("آن چیست که دندان دارد ولی غذا نمی‌خورد؟", "شانه"),
-    ("آن چیست که هرچه از آن برداری بزرگ‌تر می‌شود؟", "چاله"),
-    ("آن چیست که پا ندارد ولی حرکت می‌کند؟", "زمان"),
-]
-
-async def game_handler(update, context, text):
-    if "معما بگو" in text:
-        question, answer = random.choice(RIDDLES)
-        context.user_data["riddle_answer"] = answer
-
-        await update.message.reply_text(
-            "🧩 معمای تو:\n\n" + question
-        )
-        return True
-
-    if "حدس عدد" in text:
-        number = random.randint(1, 10)
-        context.user_data["game"] = number
-
-        await update.message.reply_text(
-            "🎮 یک عدد بین ۱ تا ۱۰ انتخاب کردم!\n"
-            "حدست رو بفرست."
-        )
-        return True
-
-    if context.user_data.get("game") is not None:
-        try:
-            guess = int(text)
-            number = context.user_data["game"]
-
-            if guess == number:
-                await update.message.reply_text(
-                    "🎉 آفرین! درست حدس زدی."
-                )
-                context.user_data["game"] = None
-            else:
-                await update.message.reply_text(
-                    "نههه! دوباره امتحان کن 😼"
-                )
-            return True
-        except ValueError:
-            pass
-
-    if context.user_data.get("riddle_answer"):
-        answer = context.user_data["riddle_answer"]
-
-        if normalize(text) == normalize(answer):
-            await update.message.reply_text("👏 آفرین! درست گفتی.")
-            context.user_data["riddle_answer"] = None
-            return True
-
-    return False
-
-def normalize(text):
-    return (
-        text.lower()
-        .replace("ي", "ی")
-        .replace("ك", "ک")
-        .strip()
-    )
-
-# ==============================
-# WEB SEARCH
-# ==============================
+# ---------------- WEB SEARCH ----------------
 
 async def search_web(query):
-    def run_search():
-        with DDGS() as ddgs:
-            return list(ddgs.text(query, max_results=5))
-
     try:
-        results = await asyncio.to_thread(run_search)
+        def search():
+            with DDGS() as ddgs:
+                return list(ddgs.text(query, max_results=5))
+
+        results = await asyncio.to_thread(search)
 
         if not results:
-            return "چیزی پیدا نکردم."
+            return ""
 
-        return "\n\n".join(
-            f"• {item.get('title', '')}\n"
-            f"{item.get('body', '')}\n"
-            f"{item.get('href', '')}"
-            for item in results
+        return "\n".join(
+            f"{x.get('title', '')}: {x.get('body', '')}"
+            for x in results
         )
 
-    except Exception as e:
-        logger.error("Search error: %s", e)
-        return "فعلاً جستجو برام ممکن نیست."
+    except Exception:
+        logging.exception("Search error")
+        return ""
 
-# ==============================
-# AI CHAT
-# ==============================
+# ---------------- AI ----------------
 
-async def ask_garfield(chat_id, user_id, text):
-    memories = get_memories(chat_id, user_id)
+async def ask_garfield(chat_id, user_id, username, text, extra=""):
+    memory = get_memories(chat_id, user_id)
 
-    memory_text = "\n".join(
-        f"{kind}: {value}" for kind, value in memories
-    )
+    adult = adult_enabled(chat_id, user_id)
 
-    history = histories[(chat_id, user_id)]
+    system = PERSONALITY
 
-    messages = [
-        {
-            "role": "system",
-            "content": PERSONALITY
-            + "\n\nاطلاعاتی که از این کاربر می‌دانی:\n"
-            + (memory_text or "هنوز اطلاعاتی ذخیره نشده است.")
-        }
-    ]
+    system += "\n\nنام کاربر: " + username
 
-    messages.extend(history[-10:])
+    if memory:
+        system += "\nاطلاعاتی که کاربر خواسته به خاطر بسپاری:\n"
+        system += "\n".join(memory[-20:])
+
+    if adult:
+        system += """
+این کاربر اجازه شوخی بزرگسالانه و فحش دوستانه داده است.
+در حد شوخی کلامی و غیرصریح آزاد هستی.
+"""
+
+    else:
+        system += """
+این کاربر اجازه فحش و شوخی بزرگسالانه نداده است.
+مودبانه و بدون فحش جواب بده.
+"""
+
+    if extra:
+        system += "\nاطلاعات کمکی:\n" + extra
+
+    history_key = (chat_id, user_id)
+
+    messages = [{"role": "system", "content": system}]
+
+    messages.extend(histories[history_key])
+
     messages.append({
         "role": "user",
         "content": text
     })
 
-    response = await client.chat.completions.create(
-        model=MODEL,
-        messages=messages,
-        temperature=0.85,
-        max_tokens=450
+    for attempt in range(3):
+        try:
+            response = await client.chat.completions.create(
+                model=MODEL,
+                messages=messages,
+                temperature=1,
+                max_completion_tokens=350,
+            )
+
+            answer = response.choices[0].message.content
+
+            histories[history_key].append({
+                "role": "user",
+                "content": text
+            })
+
+            histories[history_key].append({
+                "role": "assistant",
+                "content": answer
+            })
+
+            return answer
+
+        except Exception:
+            logging.exception("GROQ ERROR")
+
+            if attempt < 2:
+                await asyncio.sleep(2 * (attempt + 1))
+
+    return "اوه، مغزم هنگ کرد! یه بار دیگه امتحان کن 😼"
+
+# ---------------- COMMANDS ----------------
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "😼 من گارفیلدم!\n\n"
+        "برای صحبت اسمم رو صدا کن یا پیامم رو ریپلای کن.\n\n"
+        "/help راهنما\n"
+        "/adult_on اجازه شوخی بزرگسالانه\n"
+        "/adult_off خاموش کردن شوخی بزرگسالانه\n"
+        "/forget پاک کردن حافظه\n"
+        "/game شروع بازی حدس عدد\n"
+        "/stopgame توقف بازی\n\n"
+        "یادگیری:\n"
+        "گارفیلد یاد بگیر اسم گربه من میلو است"
     )
 
-    answer = response.choices[0].message.content
+async def adult_on(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    chat = update.effective_chat
 
-    history.append({"role": "user", "content": text})
-    history.append({"role": "assistant", "content": answer})
+    set_adult(chat.id, user.id, True)
 
-    histories[(chat_id, user_id)] = history[-12:]
+    await update.message.reply_text(
+        "😈 باشه! اجازه شوخی بزرگسالانه رو فعال کردی. "
+        "هر وقت خواستی با /adult_off خاموشش کن."
+    )
 
-    return answer
+async def adult_off(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    chat = update.effective_chat
 
-# ==============================
-# MESSAGE HANDLER
-# ==============================
+    set_adult(chat.id, user.id, False)
 
-async def message_handler(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
-    if not update.message or not update.message.text:
+    await update.message.reply_text(
+        "باشه، حالت شوخی بزرگسالانه خاموش شد."
+    )
+
+async def forget(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    chat = update.effective_chat
+
+    clear_memories(chat.id, user.id)
+    histories[(chat.id, user.id)].clear()
+
+    await update.message.reply_text(
+        "حافظه مربوط به گفت‌وگوی تو پاک شد."
+    )
+
+async def start_game(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    chat = update.effective_chat
+
+    games[(chat.id, user.id)] = random.randint(1, 20)
+
+    await update.message.reply_text(
+        "🎮 عددی بین ۱ تا ۲۰ انتخاب کردم. حدس بزن!"
+    )
+
+async def stop_game(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    chat = update.effective_chat
+
+    games.pop((chat.id, user.id), None)
+
+    await update.message.reply_text("بازی متوقف شد.")
+
+# ---------------- MESSAGE HANDLER ----------------
+
+async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.message
+
+    if not message or not message.text:
         return
 
-    text = update.message.text.strip()
-    chat = update.effective_chat
     user = update.effective_user
+    chat = update.effective_chat
+    text = message.text.strip()
 
-    if chat.type != "private":
-        bot_username = context.bot.username
+    if user.is_bot:
+        return
 
-        mentioned = (
-            bot_username and
-            f"@{bot_username.lower()}" in text.lower()
-        )
+    # Learning
+    if text.startswith("گارفیلد یاد بگیر"):
+        memory = text.replace("گارفیلد یاد بگیر", "", 1).strip()
 
-        replied = (
-            update.message.reply_to_message and
-            update.message.reply_to_message.from_user.id
-            == context.bot.id
-        )
+        if memory:
+            save_memory(chat.id, user.id, memory)
+            await message.reply_text("یاد گرفتم! 😼")
+        return
 
-        if not mentioned and not replied and "گارفیلد" not in text:
+    # Forget command in Persian
+    if text in ["گارفیلد فراموش کن", "گارفیلد حافظه رو پاک کن"]:
+        clear_memories(chat.id, user.id)
+        histories[(chat.id, user.id)].clear()
+        await message.reply_text("فراموش کردم.")
+        return
+
+    # Number game
+    game_key = (chat.id, user.id)
+
+    if game_key in games:
+        if text.isdigit():
+            guess = int(text)
+            answer = games[game_key]
+
+            if guess == answer:
+                await message.reply_text("آفرین! بردی 🏆")
+                games.pop(game_key, None)
+
+            elif guess < answer:
+                await message.reply_text("بالاتر برو 😼")
+
+            else:
+                await message.reply_text("پایین‌تر بیا!")
+
             return
 
+    # Save joke for replied person
+    if message.reply_to_message and text.startswith("گارفیلد یادش بنداز"):
+        target = message.reply_to_message.from_user
+
+        if target:
+            joke = text.replace("گارفیلد یادش بنداز", "", 1).strip()
+
+            if joke:
+                save_joke(chat.id, target.id, target.first_name, joke)
+                await message.reply_text("این شوخی رو برایش نگه داشتم 😈")
+
+        return
+
+    # Invoke detection
+    called = (
+        "گارفیلد" in text.lower()
+        or "garfield" in text.lower()
+    )
+
+    replied_to_bot = (
+        message.reply_to_message
+        and message.reply_to_message.from_user
+        and message.reply_to_message.from_user.id == context.bot.id
+    )
+
+    if chat.type != "private" and not called and not replied_to_bot:
+        return
+
+    # Stored jokes
+    jokes = get_jokes(chat.id, user.id)
+
+    extra = ""
+
+    if jokes and random.random() < 0.25:
+        extra = "شوخی ذخیره‌شده درباره این کاربر:\n" + random.choice(jokes)
+
+    # Web search for current information
+    news_words = [
+        "اخبار امروز",
+        "آخرین خبر",
+        "خبر جدید",
+        "قیمت امروز",
+        "latest news",
+        "today news",
+    ]
+
+    if any(word in text.lower() for word in news_words):
+        web_result = await search_web(text)
+        if web_result:
+            extra += "\nنتایج جست‌وجوی اینترنت:\n" + web_result
+
+    # Remove invocation word
     clean_text = re.sub(
-        r"^گارفیلد[\s،,:!؟-]*",
+        r"(?i)\bgarfield\b|گارفیلد",
         "",
-        text,
-        flags=re.IGNORECASE
+        text
     ).strip()
 
     if not clean_text:
-        return
+        clean_text = "یه چیزی بگو."
 
-    if await learning_handler(update, text):
-        return
+    await context.bot.send_chat_action(
+        chat_id=chat.id,
+        action="typing"
+    )
 
-    if await game_handler(update, context, clean_text):
-        return
+    answer = await ask_garfield(
+        chat.id,
+        user.id,
+        user.first_name,
+        clean_text,
+        extra
+    )
 
-    if "جستجو" in clean_text or "اخبار" in clean_text:
-        await update.message.reply_text("🔎 دارم جستجو می‌کنم...")
-        result = await search_web(clean_text)
+    await message.reply_text(answer)
 
-        await update.message.reply_text(
-            result[:4000]
-        )
-        return
-
-    if clean_text.startswith("بهش بگو") and update.message.reply_to_message:
-        target = update.message.reply_to_message.from_user
-
-        joke = clean_text.replace("بهش بگو", "", 1).strip()
-
-        conn.execute(
-            "INSERT INTO jokes (chat_id,user_id,target_id,joke) "
-            "VALUES (?,?,?,?)",
-            (chat.id, user.id, target.id, joke)
-        )
-        conn.commit()
-
-        await update.message.reply_text(
-            f"😼 پیام برای {target.first_name}:\n\n{joke}"
-        )
-        return
-
-    try:
-        answer = await ask_garfield(
-            chat.id,
-            user.id,
-            clean_text
-        )
-
-        await update.message.reply_text(answer)
-
-    except Exception as e:
-        logger.error("AI error: %s", e)
-
-        if "429" in str(e):
-            await update.message.reply_text(
-                "😿 سهمیه روزانه هوش مصنوعی تموم شده. "
-                "بعد از تمدید سهمیه دوباره امتحان کن."
-            )
-        else:
-            await update.message.reply_text(
-                "یه لحظه مغزم هنگ کرد! دوباره امتحان کن 😹"
-            )
-
-# ==============================
-# MAIN
-# ==============================
+# ---------------- MAIN ----------------
 
 def main():
+    init_db()
+
     app = Application.builder().token(BOT_TOKEN).build()
 
-    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("help", help_command))
+    app.add_handler(CommandHandler("adult_on", adult_on))
+    app.add_handler(CommandHandler("adult_off", adult_off))
+    app.add_handler(CommandHandler("forget", forget))
+    app.add_handler(CommandHandler("game", start_game))
+    app.add_handler(CommandHandler("stopgame", stop_game))
+
     app.add_handler(
-        CallbackQueryHandler(panel_callback)
-    )
-    app.add_handler(
-        MessageHandler(
-            filters.TEXT & ~filters.COMMAND,
-            message_handler
-        )
+        MessageHandler(filters.TEXT & ~filters.COMMAND, handle)
     )
 
-    logger.info("Garfield is running...")
+    logging.info("Garfield is running...")
+
     app.run_polling()
 
 if __name__ == "__main__":
