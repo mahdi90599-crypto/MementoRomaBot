@@ -1,3 +1,4 @@
+
 import os
 import re
 import random
@@ -7,6 +8,11 @@ import sqlite3
 from collections import defaultdict, deque
 
 from groq import AsyncGroq
+from groq import RateLimitError
+
+from google import genai
+from google.genai import types
+
 from ddgs import DDGS
 
 from telegram import Update
@@ -18,14 +24,24 @@ from telegram.ext import (
     filters,
 )
 
-# ---------------- CONFIG ----------------
+# CONFIG
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
-GROQ_API_KEY = os.environ["GROQ_API_KEY"]
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
-MODEL = "openai/gpt-oss-20b"
+GROQ_MODEL = "openai/gpt-oss-20b"
+GEMINI_MODEL = "gemini-3.8-flash"
 
-client = AsyncGroq(api_key=GROQ_API_KEY)
+groq_client = (
+    AsyncGroq(api_key=GROQ_API_KEY)
+    if GROQ_API_KEY else None
+)
+
+gemini_client = (
+    genai.Client(api_key=GEMINI_API_KEY)
+    if GEMINI_API_KEY else None
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -37,7 +53,29 @@ DB = "garfield.db"
 histories = defaultdict(lambda: deque(maxlen=16))
 games = {}
 
-# ---------------- DATABASE ----------------
+PERSONALITY = """
+تو گارفیلد هستی؛ شخصیتی باهوش، شیطون،
+تخس، بامزه، حاضر جواب و کمی پررو.
+
+فارسی محاوره‌ای و روان حرف بزن.
+اگر طرف انگلیسی حرف زد انگلیسی جواب بده.
+فارسی و انگلیسی ترکیبی را هم بفهم.
+
+شوخی‌ها طبیعی و متنوع باشند.
+اهل کل‌کل، طعنه و شوخی دوپهلو باش.
+مدام درباره لازانیا حرف نزن.
+
+اگر کسی ناراحت بود مهربان باش.
+جواب‌ها معمولاً کوتاه و جذاب باشند.
+اخبار و اطلاعات روز را حدس نزن.
+
+فحش و شوخی بزرگسالانه فقط وقتی مجاز است
+که خود همان کاربر اجازه داده باشد.
+حتی در آن حالت هم شوخی غیرصریح و دوستانه باشد.
+اگر کاربر خواست متوقف شود فوراً متوقف شو.
+"""
+
+# DATABASE
 
 def db():
     return sqlite3.connect(DB)
@@ -53,6 +91,15 @@ def init_db():
         """)
 
         con.execute("""
+        CREATE TABLE IF NOT EXISTS adult_permissions (
+            chat_id INTEGER,
+            user_id INTEGER,
+            enabled INTEGER DEFAULT 0,
+            PRIMARY KEY(chat_id,user_id)
+        )
+        """)
+
+        con.execute("""
         CREATE TABLE IF NOT EXISTS jokes (
             chat_id INTEGER,
             target_id INTEGER,
@@ -61,19 +108,10 @@ def init_db():
         )
         """)
 
-        con.execute("""
-        CREATE TABLE IF NOT EXISTS adult_permissions (
-            chat_id INTEGER,
-            user_id INTEGER,
-            enabled INTEGER DEFAULT 0,
-            PRIMARY KEY(chat_id, user_id)
-        )
-        """)
-
 def save_memory(chat_id, user_id, value):
     with db() as con:
         con.execute(
-            "INSERT INTO memories VALUES (?, ?, ?)",
+            "INSERT INTO memories VALUES (?,?,?)",
             (chat_id, user_id, value)
         )
 
@@ -112,7 +150,7 @@ def set_adult(chat_id, user_id, enabled):
 def save_joke(chat_id, target_id, target_name, content):
     with db() as con:
         con.execute(
-            "INSERT INTO jokes VALUES (?, ?, ?, ?)",
+            "INSERT INTO jokes VALUES (?,?,?,?)",
             (chat_id, target_id, target_name, content)
         )
 
@@ -124,33 +162,7 @@ def get_jokes(chat_id, target_id):
         ).fetchall()
     return [x[0] for x in rows]
 
-# ---------------- PERSONALITY ----------------
-
-PERSONALITY = """
-تو گارفیلد هستی؛ یک شخصیت کارتونی باهوش، شیطون،
-تخس، حاضر جواب، بامزه و کمی پررو.
-
-با فارسی محاوره‌ای و روان حرف بزن.
-اگر طرف انگلیسی حرف زد، انگلیسی جواب بده.
-فارسی و انگلیسی ترکیبی را هم بفهم.
-
-شوخی‌ها طبیعی، زیرکانه و متنوع باشند.
-اهل کل‌کل، طعنه و شوخی دوپهلو باش.
-مدام درباره لازانیا حرف نزن.
-جواب‌ها معمولاً کوتاه و جذاب باشند.
-
-اگر کسی ناراحت بود، با او مهربان باش.
-اطلاعات و اخبار روز را حدس نزن.
-هرگز ادعا نکن چیزی را می‌دانی که نمی‌دانی.
-
-فحش و شوخی بزرگسالانه فقط وقتی مجاز است
-که خود همان کاربر اجازه داده باشد.
-حتی در آن حالت هم شوخی باید غیرصریح،
-بدون تهدید و بدون آزار جدی باشد.
-اگر کاربر خواست متوقف شود، فوراً متوقف شو.
-"""
-
-# ---------------- WEB SEARCH ----------------
+# WEB SEARCH
 
 async def search_web(query):
     try:
@@ -160,157 +172,173 @@ async def search_web(query):
 
         results = await asyncio.to_thread(search)
 
-        if not results:
-            return ""
-
         return "\n".join(
-            f"{x.get('title', '')}: {x.get('body', '')}"
+            f"{x.get('title','')}: {x.get('body','')}"
             for x in results
         )
 
     except Exception:
-        logging.exception("Search error")
+        logging.exception("SEARCH ERROR")
         return ""
 
-# ---------------- AI ----------------
+# AI PROVIDERS
+
+async def ask_groq(messages):
+    response = await groq_client.chat.completions.create(
+        model=GROQ_MODEL,
+        messages=messages,
+        temperature=1,
+        max_completion_tokens=350,
+    )
+
+    return response.choices[0].message.content
+
+async def ask_gemini(messages):
+    prompt = "\n\n".join(
+        f"{m['role'].upper()}: {m['content']}"
+        for m in messages
+        if m["role"] != "system"
+    )
+
+    system = messages[0]["content"]
+
+    response = await gemini_client.aio.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            system_instruction=system,
+            temperature=0.9,
+            max_output_tokens=350,
+        ),
+    )
+
+    if not response.text:
+        raise RuntimeError("Gemini returned empty response")
+
+    return response.text
+
+async def ask_ai(messages):
+    # First provider: Groq
+    if groq_client:
+        try:
+            answer = await ask_groq(messages)
+            if answer:
+                logging.info("AI PROVIDER: GROQ")
+                return answer
+
+        except Exception:
+            logging.exception("GROQ FAILED - SWITCHING PROVIDER")
+
+    # Backup provider: Gemini
+    if gemini_client:
+        try:
+            answer = await ask_gemini(messages)
+            logging.info("AI PROVIDER: GEMINI")
+            return answer
+
+        except Exception:
+            logging.exception("GEMINI FAILED")
+
+    return "هر دو موتور هوش مصنوعی فعلاً مشکل دارن! یکم بعد امتحان کن 😿"
+
+# CHAT
 
 async def ask_garfield(chat_id, user_id, username, text, extra=""):
     memory = get_memories(chat_id, user_id)
 
-    adult = adult_enabled(chat_id, user_id)
-
     system = PERSONALITY
-
-    system += "\n\nنام کاربر: " + username
+    system += "\nنام کاربر: " + username
 
     if memory:
-        system += "\nاطلاعاتی که کاربر خواسته به خاطر بسپاری:\n"
+        system += "\nاطلاعات ذخیره‌شده:\n"
         system += "\n".join(memory[-20:])
 
-    if adult:
-        system += """
-این کاربر اجازه شوخی بزرگسالانه و فحش دوستانه داده است.
-در حد شوخی کلامی و غیرصریح آزاد هستی.
-"""
-
+    if adult_enabled(chat_id, user_id):
+        system += "\nاین کاربر اجازه شوخی بزرگسالانه داده است."
     else:
-        system += """
-این کاربر اجازه فحش و شوخی بزرگسالانه نداده است.
-مودبانه و بدون فحش جواب بده.
-"""
+        system += "\nاین کاربر اجازه فحش و شوخی بزرگسالانه نداده است."
 
     if extra:
         system += "\nاطلاعات کمکی:\n" + extra
 
-    history_key = (chat_id, user_id)
+    key = (chat_id, user_id)
 
     messages = [{"role": "system", "content": system}]
+    messages.extend(histories[key])
+    messages.append({"role": "user", "content": text})
 
-    messages.extend(histories[history_key])
+    answer = await ask_ai(messages)
 
-    messages.append({
+    if answer.startswith("هر دو موتور"):
+        return answer
+
+    histories[key].append({
         "role": "user",
         "content": text
     })
 
-    for attempt in range(3):
-        try:
-            response = await client.chat.completions.create(
-                model=MODEL,
-                messages=messages,
-                temperature=1,
-                max_completion_tokens=350,
-            )
+    histories[key].append({
+        "role": "assistant",
+        "content": answer
+    })
 
-            answer = response.choices[0].message.content
+    return answer
 
-            histories[history_key].append({
-                "role": "user",
-                "content": text
-            })
-
-            histories[history_key].append({
-                "role": "assistant",
-                "content": answer
-            })
-
-            return answer
-
-        except Exception:
-            logging.exception("GROQ ERROR")
-
-            if attempt < 2:
-                await asyncio.sleep(2 * (attempt + 1))
-
-    return "اوه، مغزم هنگ کرد! یه بار دیگه امتحان کن 😼"
-
-# ---------------- COMMANDS ----------------
+# COMMANDS
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "😼 من گارفیلدم!\n\n"
-        "برای صحبت اسمم رو صدا کن یا پیامم رو ریپلای کن.\n\n"
+        "😼 گارفیلد آماده است!\n\n"
         "/help راهنما\n"
-        "/adult_on اجازه شوخی بزرگسالانه\n"
+        "/adult_on فعال کردن شوخی بزرگسالانه\n"
         "/adult_off خاموش کردن شوخی بزرگسالانه\n"
         "/forget پاک کردن حافظه\n"
-        "/game شروع بازی حدس عدد\n"
+        "/game بازی حدس عدد\n"
         "/stopgame توقف بازی\n\n"
         "یادگیری:\n"
         "گارفیلد یاد بگیر اسم گربه من میلو است"
     )
 
 async def adult_on(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    chat = update.effective_chat
-
-    set_adult(chat.id, user.id, True)
-
-    await update.message.reply_text(
-        "😈 باشه! اجازه شوخی بزرگسالانه رو فعال کردی. "
-        "هر وقت خواستی با /adult_off خاموشش کن."
+    set_adult(
+        update.effective_chat.id,
+        update.effective_user.id,
+        True
     )
+    await update.message.reply_text("😈 حالت شوخی بزرگسالانه فعال شد!")
 
 async def adult_off(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    chat = update.effective_chat
-
-    set_adult(chat.id, user.id, False)
-
-    await update.message.reply_text(
-        "باشه، حالت شوخی بزرگسالانه خاموش شد."
+    set_adult(
+        update.effective_chat.id,
+        update.effective_user.id,
+        False
     )
+    await update.message.reply_text("حالت شوخی بزرگسالانه خاموش شد.")
 
 async def forget(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    chat = update.effective_chat
+    chat_id = update.effective_chat.id
+    user_id = update.effective_user.id
 
-    clear_memories(chat.id, user.id)
-    histories[(chat.id, user.id)].clear()
+    clear_memories(chat_id, user_id)
+    histories[(chat_id, user_id)].clear()
 
-    await update.message.reply_text(
-        "حافظه مربوط به گفت‌وگوی تو پاک شد."
-    )
+    await update.message.reply_text("حافظه‌ات پاک شد.")
 
 async def start_game(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    chat = update.effective_chat
-
-    games[(chat.id, user.id)] = random.randint(1, 20)
+    key = (update.effective_chat.id, update.effective_user.id)
+    games[key] = random.randint(1, 20)
 
     await update.message.reply_text(
         "🎮 عددی بین ۱ تا ۲۰ انتخاب کردم. حدس بزن!"
     )
 
 async def stop_game(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    chat = update.effective_chat
-
-    games.pop((chat.id, user.id), None)
+    key = (update.effective_chat.id, update.effective_user.id)
+    games.pop(key, None)
 
     await update.message.reply_text("بازی متوقف شد.")
 
-# ---------------- MESSAGE HANDLER ----------------
+# MESSAGE HANDLER
 
 async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.message
@@ -327,51 +355,44 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # Learning
     if text.startswith("گارفیلد یاد بگیر"):
-        memory = text.replace("گارفیلد یاد بگیر", "", 1).strip()
+        value = text.replace("گارفیلد یاد بگیر", "", 1).strip()
 
-        if memory:
-            save_memory(chat.id, user.id, memory)
+        if value:
+            save_memory(chat.id, user.id, value)
             await message.reply_text("یاد گرفتم! 😼")
         return
 
-    # Forget command in Persian
+    # Forget
     if text in ["گارفیلد فراموش کن", "گارفیلد حافظه رو پاک کن"]:
         clear_memories(chat.id, user.id)
         histories[(chat.id, user.id)].clear()
         await message.reply_text("فراموش کردم.")
         return
 
-    # Number game
-    game_key = (chat.id, user.id)
+    # Game
+    key = (chat.id, user.id)
 
-    if game_key in games:
-        if text.isdigit():
-            guess = int(text)
-            answer = games[game_key]
+    if key in games and text.isdigit():
+        guess = int(text)
+        answer = games[key]
 
-            if guess == answer:
-                await message.reply_text("آفرین! بردی 🏆")
-                games.pop(game_key, None)
+        if guess == answer:
+            games.pop(key, None)
+            await message.reply_text("آفرین! برنده شدی 🏆")
+        elif guess < answer:
+            await message.reply_text("بالاتر برو 😼")
+        else:
+            await message.reply_text("پایین‌تر بیا!")
+        return
 
-            elif guess < answer:
-                await message.reply_text("بالاتر برو 😼")
-
-            else:
-                await message.reply_text("پایین‌تر بیا!")
-
-            return
-
-    # Save joke for replied person
+    # Store a joke for replied user
     if message.reply_to_message and text.startswith("گارفیلد یادش بنداز"):
         target = message.reply_to_message.from_user
+        joke = text.replace("گارفیلد یادش بنداز", "", 1).strip()
 
-        if target:
-            joke = text.replace("گارفیلد یادش بنداز", "", 1).strip()
-
-            if joke:
-                save_joke(chat.id, target.id, target.first_name, joke)
-                await message.reply_text("این شوخی رو برایش نگه داشتم 😈")
-
+        if target and joke:
+            save_joke(chat.id, target.id, target.first_name, joke)
+            await message.reply_text("شوخی رو ذخیره کردم 😈")
         return
 
     # Invoke detection
@@ -380,47 +401,39 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
         or "garfield" in text.lower()
     )
 
-    replied_to_bot = (
+    replied = (
         message.reply_to_message
         and message.reply_to_message.from_user
         and message.reply_to_message.from_user.id == context.bot.id
     )
 
-    if chat.type != "private" and not called and not replied_to_bot:
+    if chat.type != "private" and not called and not replied:
         return
-
-    # Stored jokes
-    jokes = get_jokes(chat.id, user.id)
 
     extra = ""
 
+    jokes = get_jokes(chat.id, user.id)
     if jokes and random.random() < 0.25:
-        extra = "شوخی ذخیره‌شده درباره این کاربر:\n" + random.choice(jokes)
+        extra += "\nشوخی ذخیره‌شده:\n" + random.choice(jokes)
 
-    # Web search for current information
     news_words = [
-        "اخبار امروز",
-        "آخرین خبر",
-        "خبر جدید",
-        "قیمت امروز",
-        "latest news",
-        "today news",
+        "اخبار امروز", "آخرین خبر", "خبر جدید",
+        "قیمت امروز", "latest news", "today news"
     ]
 
-    if any(word in text.lower() for word in news_words):
-        web_result = await search_web(text)
-        if web_result:
-            extra += "\nنتایج جست‌وجوی اینترنت:\n" + web_result
+    if any(w in text.lower() for w in news_words):
+        web = await search_web(text)
+        if web:
+            extra += "\nنتایج وب:\n" + web
 
-    # Remove invocation word
-    clean_text = re.sub(
+    clean = re.sub(
         r"(?i)\bgarfield\b|گارفیلد",
         "",
         text
     ).strip()
 
-    if not clean_text:
-        clean_text = "یه چیزی بگو."
+    if not clean:
+        clean = "یه چیزی بگو!"
 
     await context.bot.send_chat_action(
         chat_id=chat.id,
@@ -431,16 +444,19 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
         chat.id,
         user.id,
         user.first_name,
-        clean_text,
+        clean,
         extra
     )
 
     await message.reply_text(answer)
 
-# ---------------- MAIN ----------------
+# MAIN
 
 def main():
     init_db()
+
+    if not groq_client and not gemini_client:
+        raise RuntimeError("No AI API key configured!")
 
     app = Application.builder().token(BOT_TOKEN).build()
 
@@ -455,7 +471,7 @@ def main():
         MessageHandler(filters.TEXT & ~filters.COMMAND, handle)
     )
 
-    logging.info("Garfield is running...")
+    logging.info("GARFIELD STARTED")
 
     app.run_polling()
 
