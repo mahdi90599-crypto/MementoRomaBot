@@ -5,14 +5,14 @@ import random
 import asyncio
 import logging
 import sqlite3
+import tempfile
+from pathlib import Path
 from collections import defaultdict, deque
 
+import edge_tts
 from groq import AsyncGroq
-from groq import RateLimitError
-
 from google import genai
 from google.genai import types
-
 from ddgs import DDGS
 
 from telegram import Update
@@ -33,15 +33,10 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 GROQ_MODEL = "openai/gpt-oss-20b"
 GEMINI_MODEL = "gemini-3.8-flash"
 
-groq_client = (
-    AsyncGroq(api_key=GROQ_API_KEY)
-    if GROQ_API_KEY else None
-)
+VOICE_NAME = "fa-IR-FaridNeural"
 
-gemini_client = (
-    genai.Client(api_key=GEMINI_API_KEY)
-    if GEMINI_API_KEY else None
-)
+groq_client = AsyncGroq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
+gemini_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
 logging.basicConfig(
     level=logging.INFO,
@@ -49,7 +44,6 @@ logging.basicConfig(
 )
 
 DB = "garfield.db"
-
 histories = defaultdict(lambda: deque(maxlen=16))
 games = {}
 
@@ -190,7 +184,6 @@ async def ask_groq(messages):
         temperature=1,
         max_completion_tokens=350,
     )
-
     return response.choices[0].message.content
 
 async def ask_gemini(messages):
@@ -218,28 +211,89 @@ async def ask_gemini(messages):
     return response.text
 
 async def ask_ai(messages):
-    # First provider: Groq
     if groq_client:
         try:
             answer = await ask_groq(messages)
             if answer:
                 logging.info("AI PROVIDER: GROQ")
                 return answer
-
         except Exception:
-            logging.exception("GROQ FAILED - SWITCHING PROVIDER")
+            logging.exception("GROQ FAILED")
 
-    # Backup provider: Gemini
     if gemini_client:
         try:
             answer = await ask_gemini(messages)
             logging.info("AI PROVIDER: GEMINI")
             return answer
-
         except Exception:
             logging.exception("GEMINI FAILED")
 
     return "هر دو موتور هوش مصنوعی فعلاً مشکل دارن! یکم بعد امتحان کن 😿"
+
+# VOICE GENERATION
+
+async def create_voice(text, output_path):
+    communicate = edge_tts.Communicate(
+        text=text,
+        voice=VOICE_NAME,
+        rate="+5%",
+        pitch="-10Hz",
+    )
+
+    await communicate.save(output_path)
+
+    # Convert MP3 to Telegram voice-note format
+    ogg_path = str(Path(output_path).with_suffix(".ogg"))
+
+    process = await asyncio.create_subprocess_exec(
+        "ffmpeg",
+        "-y",
+        "-i", output_path,
+        "-c:a", "libopus",
+        "-b:a", "32k",
+        "-vbr", "on",
+        ogg_path,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+    )
+
+    _, stderr = await process.communicate()
+
+    if process.returncode != 0:
+        raise RuntimeError(
+            f"FFmpeg failed: {stderr.decode(errors='ignore')}"
+        )
+
+    return ogg_path
+
+async def send_garfield_voice(message, text):
+    mp3_path = None
+    ogg_path = None
+
+    try:
+        with tempfile.NamedTemporaryFile(
+            suffix=".mp3", delete=False
+        ) as temp:
+            mp3_path = temp.name
+
+        ogg_path = await create_voice(text, mp3_path)
+
+        with open(ogg_path, "rb") as audio:
+            await message.reply_voice(
+                voice=audio,
+                caption=text[:1024]
+            )
+
+    except Exception:
+        logging.exception("VOICE ERROR")
+        await message.reply_text(
+            "صدای من فعلاً یه کم گرفته! 😿\n" + text
+        )
+
+    finally:
+        for path in (mp3_path, ogg_path):
+            if path and os.path.exists(path):
+                os.remove(path)
 
 # CHAT
 
@@ -295,6 +349,8 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/forget پاک کردن حافظه\n"
         "/game بازی حدس عدد\n"
         "/stopgame توقف بازی\n\n"
+        "برای ویس بنویس:\n"
+        "گارفیلد اینو با ویس بگو\n\n"
         "یادگیری:\n"
         "گارفیلد یاد بگیر اسم گربه من میلو است"
     )
@@ -353,7 +409,6 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if user.is_bot:
         return
 
-    # Learning
     if text.startswith("گارفیلد یاد بگیر"):
         value = text.replace("گارفیلد یاد بگیر", "", 1).strip()
 
@@ -362,14 +417,12 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await message.reply_text("یاد گرفتم! 😼")
         return
 
-    # Forget
     if text in ["گارفیلد فراموش کن", "گارفیلد حافظه رو پاک کن"]:
         clear_memories(chat.id, user.id)
         histories[(chat.id, user.id)].clear()
         await message.reply_text("فراموش کردم.")
         return
 
-    # Game
     key = (chat.id, user.id)
 
     if key in games and text.isdigit():
@@ -385,7 +438,6 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await message.reply_text("پایین‌تر بیا!")
         return
 
-    # Store a joke for replied user
     if message.reply_to_message and text.startswith("گارفیلد یادش بنداز"):
         target = message.reply_to_message.from_user
         joke = text.replace("گارفیلد یادش بنداز", "", 1).strip()
@@ -395,7 +447,6 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await message.reply_text("شوخی رو ذخیره کردم 😈")
         return
 
-    # Invoke detection
     called = (
         "گارفیلد" in text.lower()
         or "garfield" in text.lower()
@@ -409,6 +460,13 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if chat.type != "private" and not called and not replied:
         return
+
+    # Detect voice request
+    want_voice = bool(re.search(
+        r"ویس|صوتی|با صدا|voice",
+        text,
+        re.IGNORECASE
+    ))
 
     extra = ""
 
@@ -448,7 +506,18 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
         extra
     )
 
-    await message.reply_text(answer)
+    if answer.startswith("هر دو موتور"):
+        await message.reply_text(answer)
+        return
+
+    if want_voice:
+        await context.bot.send_chat_action(
+            chat_id=chat.id,
+            action="record_voice"
+        )
+        await send_garfield_voice(message, answer)
+    else:
+        await message.reply_text(answer)
 
 # MAIN
 
@@ -472,7 +541,6 @@ def main():
     )
 
     logging.info("GARFIELD STARTED")
-
     app.run_polling()
 
 if __name__ == "__main__":
