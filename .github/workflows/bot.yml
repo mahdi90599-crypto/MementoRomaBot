@@ -30,5 +30,3 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           ADMIN_ID: ${{ secrets.ADMIN_ID }}
         run: python bot.py
-defaults:
-  
